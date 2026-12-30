@@ -345,7 +345,11 @@ void McpServer::ReplyError(const McpRequestContext& context, const std::string& 
 
 void McpServer::GetToolsList(const McpRequestContext& context, const std::string& cursor,
                              bool list_user_only_tools, const ResponseSender& response_sender) {
+#if CONFIG_SPIRAM
     constexpr size_t kMaxPayloadSize = 8000;
+#else
+    constexpr size_t kMaxPayloadSize = 4000;
+#endif
     const size_t envelope_size = ResultPrefix(context).size() + 2;
     const std::string suffix = context.modern ? R"(],"ttlMs":60000,"cacheScope":"private")" : "]";
     std::vector<std::shared_ptr<McpTool>> tools;
@@ -412,7 +416,7 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
         if (cJSON_IsObject(tool_arguments)) {
             auto value = cJSON_GetObjectItem(tool_arguments, argument.name().c_str());
             if (argument.type() == kPropertyTypeBoolean && cJSON_IsBool(value)) {
-                validation = argument.set_value<bool>(value->valueint == 1);
+                validation = argument.set_value<bool>(cJSON_IsTrue(value));
                 found = true;
             } else if (argument.type() == kPropertyTypeInteger && cJSON_IsNumber(value) &&
                        (!context.modern ||
@@ -420,6 +424,9 @@ void McpServer::DoToolCall(McpRequestContext context, std::shared_ptr<McpTool> t
                          std::trunc(value->valuedouble) == value->valuedouble &&
                          value->valuedouble >= INT_MIN && value->valuedouble <= INT_MAX))) {
                 validation = argument.set_value<int>(value->valueint);
+                found = true;
+            } else if (argument.type() == kPropertyTypeNumber && cJSON_IsNumber(value)) {
+                validation = argument.set_value<double>(value->valuedouble);
                 found = true;
             } else if (argument.type() == kPropertyTypeString && cJSON_IsString(value)) {
                 validation = argument.set_value<std::string>(value->valuestring);

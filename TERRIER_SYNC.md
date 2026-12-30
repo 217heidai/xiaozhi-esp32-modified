@@ -7,7 +7,7 @@
 ## 基线
 
 - 上游：`https://github.com/78/xiaozhi-esp32`
-- 基线提交：`a3134949`（Merge pull request #2451 from Vitalymt/fix/power-save-display-key，2026-11-24）
+- 基线提交：`v2.7.0` tag（`47d7d92`，2026-12-30 合并；此前基线 a3134949 是 squash 同步、非真 merge，合并时用 `git merge-tree --merge-base=a3134949` 计算，合并提交第二父为 v2.7.0，之后正常 merge 即可）。不启用 xiaozhi-wake：assets 不放 .xzwk 模型，运行时探针不到模型自动回退 ESP-SR（WakeNet/MultiNet）。
 - 板子：Movecall Moji ESP32-S3（`movecall/moji-esp32s3`），240×240 圆屏
 - 语言 / 唤醒词是构建参数，不在代码里：`--language zh-CN --wake-word nihaoxiaozhi`
 

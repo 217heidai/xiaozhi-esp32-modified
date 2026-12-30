@@ -58,6 +58,7 @@ list(APPEND SOURCES
     "boards/common/axp2101.cc"
     "boards/common/backlight.cc"
     "boards/common/button.cc"
+    "boards/common/deep_sleep_power.cc"
     "boards/common/i2c_device.cc"
     "boards/common/knob.cc"
     "boards/common/power_save_timer.cc"
@@ -214,6 +215,11 @@ elseif(CONFIG_BOARD_TYPE_MAGICLICK_S3_2P5)
     set(BOARD_DIR "magiclick/2p5")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_16_4)
     set(BUILTIN_ICON_FONT font_material_symbols_16_4)
+    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+elseif(CONFIG_BOARD_TYPE_OSTB_2ST_WIFI_DOUBLE_MIC_EN)
+    set(BOARD_DIR "ostb-2st-wifi-double-mic-en")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_20_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
 elseif(CONFIG_BOARD_TYPE_MAGICLICK_C3)
     set(BOARD_DIR "magiclick/c3")
@@ -515,6 +521,16 @@ elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_ePaper_3_97)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_RLCD_4_2)
     set(BOARD_DIR "waveshare/esp32-s3-rlcd-4.2")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_30_4)
+elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_RLCD_4_2B)
+    set(BOARD_DIR "waveshare/esp32-s3-touch-rlcd-4.2b")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_30_4)
+    # Both RLCD models use the same ST7305 display implementation.
+    list(APPEND SOURCES "boards/waveshare/esp32-s3-rlcd-4.2/custom_lcd_display.cc")
+elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_RLCD_4_2C)
+    set(BOARD_DIR "waveshare/esp32-s3-touch-rlcd-4.2c")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_30_4)
     set(BUILTIN_ICON_FONT font_material_symbols_30_4)
 elseif(CONFIG_BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_3_49)
@@ -960,7 +976,12 @@ elseif(CONFIG_BOARD_TYPE_AI_VOX3)
     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
 elseif(CONFIG_BOARD_TYPE_WK_ESP32S3_DEV)
-    set(BOARD_DIR "wk-esp32s3-dev")
+    set(BOARD_DIR "wksmart/wk-esp32s3-dev")
+    set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
+    set(BUILTIN_ICON_FONT font_material_symbols_20_4)
+    set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
+elseif(CONFIG_BOARD_TYPE_WK_QUADRUPED_ROBOT)
+    set(BOARD_DIR "wksmart/wk-quadruped-robot")
     set(BUILTIN_TEXT_FONT font_noto_sans_basic_20_4)
     set(BUILTIN_ICON_FONT font_material_symbols_20_4)
     set(DEFAULT_EMOJI_COLLECTION noto-color-emoji_64)
@@ -1019,12 +1040,13 @@ list(APPEND SOURCES ${BOARD_SOURCES})
 # Select one audio engine for each chip family
 if(CONFIG_IDF_TARGET_ESP32S3 OR CONFIG_IDF_TARGET_ESP32P4 OR CONFIG_IDF_TARGET_ESP32S31)
     list(APPEND SOURCES "audio/engines/afe_audio_engine.cc")
-    list(APPEND SOURCES "audio/wake_words/custom_wake_word.cc")
+    list(APPEND SOURCES "audio/wake_words/esp_multinet.cc")
     list(APPEND SOURCES "audio/wake_words/wake_word_audio_cache.cc")
 else()
     list(APPEND SOURCES "audio/engines/lite_audio_engine.cc")
-    list(APPEND SOURCES "audio/wake_words/esp_wake_word.cc")
+    list(APPEND SOURCES "audio/wake_words/esp_wakenet.cc")
 endif()
+list(APPEND SOURCES "audio/wake_words/xiaozhi_wake.cc")
 
 # Auto Select Additional Sources
 if (CONFIG_USE_ESP_BLUFI_WIFI_PROVISIONING)
@@ -1206,6 +1228,13 @@ if(CONFIG_BOARD_TYPE_ESP32_P4_FUNCTION_EV_BOARD)
         sdmmc
     )
 endif()
+# 九川 ESP32-S3 板载 TF 卡走 SDMMC 1-bit 模式
+if(CONFIG_BOARD_TYPE_JIUCHUAN)
+    list(APPEND MAIN_PRIV_REQUIRES_EXTRA
+        esp_driver_sdmmc
+        sdmmc
+    )
+endif()
 # The Otto camera board uses the USB Serial/JTAG host connection to detect
 # charging from a USB port. The board is ESP32-S3 only, so require the driver
 # on that target and keep other target builds unchanged.
@@ -1241,6 +1270,7 @@ idf_component_register(SRCS ${SOURCES}
                         bt
                         fatfs
                         xiaozhi-fonts
+                        xiaozhi-wake
                         ${MAIN_PRIV_REQUIRES_EXTRA}
                     )
 

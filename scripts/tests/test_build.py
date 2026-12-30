@@ -1016,6 +1016,103 @@ class BuildOptionTests(unittest.TestCase):
             ):
                 build._collect_wake_words(missing)
 
+    def test_wake_word_display_option_prefers_explicit_name(self):
+        self.assertEqual(
+            build._wake_word_display_option(
+                "wn10_ru_privetesp",
+                "Привет ESP",
+                kconfig_path=Path("/missing/kconfig"),
+            ),
+            'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+        )
+
+    def test_wake_word_display_option_falls_back_to_model_phrase(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            kconfig = Path(temp_dir) / "Kconfig.projbuild"
+            kconfig.write_text(
+                'config SR_WN_WN10_RU_PRIVETESP\n'
+                '    bool "Привет ESP (wn10_ru_privetesp)"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                build._wake_word_display_option(
+                    "wn10_ru_privetesp",
+                    kconfig_path=kconfig,
+                ),
+                'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+            )
+            # Unknown models and unresolved components change nothing: the
+            # firmware keeps parsing the words from the model metadata.
+            self.assertIsNone(
+                build._wake_word_display_option("wn10_unknown", kconfig_path=kconfig)
+            )
+            self.assertIsNone(
+                build._wake_word_display_option(
+                    "wn10_ru_privetesp",
+                    kconfig_path=Path(temp_dir) / "missing-kconfig",
+                )
+            )
+
+    def test_wake_word_display_option_escapes_kconfig_strings(self):
+        self.assertEqual(
+            build._kconfig_string_option(
+                "CONFIG_WAKE_WORD_DISPLAY_NAME", 'Say "Hi"'
+            ),
+            'CONFIG_WAKE_WORD_DISPLAY_NAME="Say \\"Hi\\""',
+        )
+        self.assertEqual(
+            build._kconfig_string_option("CONFIG_WAKE_WORD_DISPLAY_NAME", "a\\b"),
+            'CONFIG_WAKE_WORD_DISPLAY_NAME="a\\\\b"',
+        )
+        with self.assertRaises(ValueError):
+            build._kconfig_string_option(
+                "CONFIG_WAKE_WORD_DISPLAY_NAME", "two\nlines"
+            )
+
+    def test_wake_word_model_id_option_records_the_model(self):
+        self.assertEqual(
+            build._wake_word_model_id_option("wn10_ru_privetesp"),
+            'CONFIG_WAKE_WORD_MODEL_ID="wn10_ru_privetesp"',
+        )
+
+    def test_late_display_options_resolve_after_components_are_available(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            kconfig = Path(temp_dir) / "Kconfig.projbuild"
+            # Clean checkout: the model phrase is not resolvable yet.
+            self.assertEqual(
+                build._late_wake_word_display_options(
+                    "wn10_ru_privetesp",
+                    None,
+                    None,
+                    kconfig_path=Path(temp_dir) / "missing",
+                ),
+                [],
+            )
+            kconfig.write_text(
+                "config SR_WN_WN10_RU_PRIVETESP\n"
+                '    bool "Привет ESP (wn10_ru_privetesp)"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                build._late_wake_word_display_options(
+                    "wn10_ru_privetesp", None, None, kconfig_path=kconfig
+                ),
+                [
+                    'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+                    'CONFIG_WAKE_WORD_MODEL_ID="wn10_ru_privetesp"',
+                ],
+            )
+            # An explicit name or an already-resolved option is not redone.
+            self.assertEqual(
+                build._late_wake_word_display_options(
+                    "wn10_ru_privetesp",
+                    "Привет ESP",
+                    'CONFIG_WAKE_WORD_DISPLAY_NAME="Привет ESP"',
+                    kconfig_path=kconfig,
+                ),
+                [],
+            )
+
     def test_wake_word_alias_selects_target_engine(self):
         model, options, symbols = build._wake_word_sdkconfig_options(
             "nihaoxiaozhi",
@@ -1058,6 +1155,23 @@ class BuildOptionTests(unittest.TestCase):
                 model, options, _ = build._wake_word_sdkconfig_options("hiesp", target)
                 self.assertEqual(model, expected)
                 self.assertIn(f"CONFIG_SR_WN_{expected.upper()}=y", options)
+
+    def test_wn10_model_names_are_accepted(self):
+        model, options, symbols = build._wake_word_sdkconfig_options(
+            "wn10_ru_privetesp",
+            "esp32s3",
+        )
+        self.assertEqual(model, "wn10_ru_privetesp")
+        self.assertIn("CONFIG_USE_AFE_WAKE_WORD=y", options)
+        self.assertIn("CONFIG_SR_WN_WN10_RU_PRIVETESP=y", options)
+        self.assertEqual(
+            symbols,
+            ["CONFIG_USE_AFE_WAKE_WORD", "CONFIG_SR_WN_WN10_RU_PRIVETESP"],
+        )
+        with self.assertRaisesRegex(ValueError, "WakeNet9s"):
+            build._wake_word_sdkconfig_options("wn10_ru_privetesp", "esp32c5")
+        with self.assertRaisesRegex(ValueError, "Invalid wake word"):
+            build._wake_word_sdkconfig_options("wn11_ru_privetesp", "esp32s3")
 
     def test_wake_word_disabled_selects_no_model(self):
         model, options, symbols = build._wake_word_sdkconfig_options(
@@ -1270,7 +1384,7 @@ class BuildOptionTests(unittest.TestCase):
                         )
                         source = "\n".join(f"#define {line.split('=')[0]} 1"
                                            for line in fragment if line.endswith("=y"))
-                        if variant["board"] == "wk-esp32s3-dev":
+                        if variant["board"] == "wksmart/wk-esp32s3-dev":
                             # The WK display family is a separate Kconfig choice
                             # whose default is OLED, before the panel selection.
                             source += "\n#define CONFIG_WK_ESP32S3_DEV_DISPLAY_OLED 1"
@@ -1799,6 +1913,14 @@ class CliTests(unittest.TestCase):
             "  - variant-b\n",
         )
 
+    def test_non_build_modes_reject_wake_word_display_name(self):
+        for mode in ("--list-boards", "--list-languages", "--list-wake-words", "--select-changed"):
+            with self.subTest(mode=mode), contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit) as raised:
+                    build.main([mode, "--wake-word-display-name", "Hello"])
+                self.assertEqual(raised.exception.code, 2)
+                self.assertIn(mode, error.getvalue())
+
     def test_list_languages_supports_json(self):
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -1848,6 +1970,7 @@ class CliTests(unittest.TestCase):
             create_zip=False,
             language=None,
             wake_word=None,
+            wake_word_display_name=None,
             build_options=None,
             idf_version=(6, 0, 2),
         )
