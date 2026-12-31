@@ -1194,6 +1194,47 @@ class BuildOptionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Invalid wake word"):
             build._wake_word_sdkconfig_options("jarvis", "esp32s3")
 
+    def test_xiaozhi_wake_models_select_kconfig_and_enforce_targets(self):
+        model, options, symbols = build._wake_word_sdkconfig_options(
+            "xzwake_tiny", "esp32c3"
+        )
+        self.assertEqual(model, "xzwake_tiny")
+        self.assertIn("CONFIG_USE_XIAOZHI_WAKE=y", options)
+        self.assertIn("CONFIG_XIAOZHI_WAKE_MODEL_TINY=y", options)
+        self.assertIn("CONFIG_USE_ESP_WAKE_WORD=n", options)
+        self.assertEqual(
+            symbols,
+            ["CONFIG_USE_XIAOZHI_WAKE", "CONFIG_XIAOZHI_WAKE_MODEL_TINY"],
+        )
+        self.assertIsNone(build._wake_word_display_option("xzwake_tiny"))
+
+        model, options, symbols = build._wake_word_sdkconfig_options(
+            "xzwake_small", "esp32s3"
+        )
+        self.assertEqual(model, "xzwake_small")
+        self.assertIn("CONFIG_USE_XIAOZHI_WAKE=y", options)
+        self.assertIn("CONFIG_XIAOZHI_WAKE_MODEL_SMALL=y", options)
+        self.assertEqual(
+            symbols,
+            ["CONFIG_USE_XIAOZHI_WAKE", "CONFIG_XIAOZHI_WAKE_MODEL_SMALL"],
+        )
+
+        with self.assertRaisesRegex(ValueError, "xzwake_tiny"):
+            build._wake_word_sdkconfig_options("xzwake_small", "esp32c3")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            kconfig = Path(temp_dir) / "Kconfig.projbuild"
+            kconfig.write_text(
+                'config SR_WN_WN9S_HELLO\n    bool "Hello (wn9s_hello)"\n',
+                encoding="utf-8",
+            )
+            listed = build._collect_all_wake_words(kconfig)
+        self.assertEqual(
+            [item["model"] for item in listed[:2]],
+            ["xzwake_small", "xzwake_tiny"],
+        )
+        self.assertEqual(listed[2]["model"], "wn9s_hello")
+
     def test_board_wake_word_support_obeys_psram_dependency(self):
         self.assertTrue(build._board_supports_wake_word("esp32c3", []))
         self.assertFalse(build._board_supports_wake_word("esp32", []))
@@ -1736,17 +1777,30 @@ class LanguageBuildTests(unittest.TestCase):
                         validate.assert_any_call([expected.split("=", 1)[0]], "--language")
                         models = [item for item in fragment if item.startswith("CONFIG_SR_WN_")]
                         if variant["wake_word_supported"]:
-                            chinese = language in {"zh-CN", "zh-TW"}
-                            if target in {"esp32c3", "esp32c5", "esp32c6"}:
-                                model = "WN9S_NIHAOXIAOZHI" if chinese else "WN9S_HIESP"
+                            if "CONFIG_USE_XIAOZHI_WAKE=y" in fragment:
+                                model_sym = (
+                                    "CONFIG_XIAOZHI_WAKE_MODEL_SMALL"
+                                    if "CONFIG_XIAOZHI_WAKE_MODEL_SMALL=y" in fragment
+                                    else "CONFIG_XIAOZHI_WAKE_MODEL_TINY"
+                                )
+                                self.assertEqual(models, [])
+                                self.assertIn(f"{model_sym}=y", fragment)
+                                validate.assert_any_call(
+                                    ["CONFIG_USE_XIAOZHI_WAKE", model_sym],
+                                    "--wake-word",
+                                )
                             else:
-                                model = "WN9_NIHAOXIAOZHI_TTS" if chinese else "WN9_HIESP"
-                            self.assertEqual(models, [f"CONFIG_SR_WN_{model}=y"])
-                            validate.assert_any_call(
-                                ["CONFIG_USE_AFE_WAKE_WORD" if target in {"esp32s3", "esp32s31", "esp32p4"}
-                                 else "CONFIG_USE_ESP_WAKE_WORD", f"CONFIG_SR_WN_{model}"],
-                                "--wake-word",
-                            )
+                                chinese = language in {"zh-CN", "zh-TW"}
+                                if target in {"esp32c3", "esp32c5", "esp32c6"}:
+                                    model = "WN9S_NIHAOXIAOZHI" if chinese else "WN9S_HIESP"
+                                else:
+                                    model = "WN9_NIHAOXIAOZHI_TTS" if chinese else "WN9_HIESP"
+                                self.assertEqual(models, [f"CONFIG_SR_WN_{model}=y"])
+                                validate.assert_any_call(
+                                    ["CONFIG_USE_AFE_WAKE_WORD" if target in {"esp32s3", "esp32s31", "esp32p4"}
+                                     else "CONFIG_USE_ESP_WAKE_WORD", f"CONFIG_SR_WN_{model}"],
+                                    "--wake-word",
+                                )
                         else:
                             self.assertEqual(models, [])
                             self.assertIn("CONFIG_WAKE_WORD_DISABLED=y", fragment)
@@ -1948,7 +2002,22 @@ class CliTests(unittest.TestCase):
         ):
             build.main(["--list-wake-words", "--json"])
 
-        self.assertEqual(json.loads(output.getvalue()), wake_words)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            [
+                {
+                    "model": "xzwake_small",
+                    "phrase": "XiaozhiWake (Small)",
+                    "targets": ["esp32s3", "esp32p4", "esp32s31"],
+                },
+                {
+                    "model": "xzwake_tiny",
+                    "phrase": "XiaozhiWake (Tiny)",
+                    "targets": list(build._WAKE_WORD_TARGETS),
+                },
+                *wake_words,
+            ],
+        )
 
     def test_build_does_not_create_zip_by_default(self):
         with (

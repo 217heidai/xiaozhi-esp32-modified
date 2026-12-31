@@ -25,6 +25,27 @@ static constexpr bool kUseAfeForVoiceProcessing = false;
 AfeAudioEngine::AfeAudioEngine() { event_group_ = xEventGroupCreate(); }
 
 AfeAudioEngine::~AfeAudioEngine() {
+    if (aec_task_ != nullptr) {
+        {
+            std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+            aec_stop_.store(true);
+            aec_cv_.notify_all();
+        }
+        while (!aec_task_exited_.load()) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+        }
+        aec_task_ = nullptr;
+    }
+    if (xz_aec_ != nullptr) {
+        xz_aec_destroy(xz_aec_);
+        xz_aec_ = nullptr;
+    }
+    if (aec_task_stack_ != nullptr) {
+        heap_caps_free(aec_task_stack_);
+    }
+    if (aec_task_buffer_ != nullptr) {
+        heap_caps_free(aec_task_buffer_);
+    }
     xiaozhi_wake_.reset();
     esp_multinet_.reset();
     if (afe_data_ != nullptr) {
@@ -153,13 +174,20 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         return true;
     }
 
-    int ref_num = codec_->input_reference() ? 1 : 0;
     std::string input_format;
-    for (int i = 0; i < codec_->input_channels() - ref_num; ++i) {
-        input_format.push_back('M');
-    }
-    for (int i = 0; i < ref_num; ++i) {
-        input_format.push_back('R');
+    if (codec_->input_reference()) {
+        xz_aec_config_t xz_aec_cfg = xz_aec_default_config();
+        xz_aec_ = xz_aec_create(&xz_aec_cfg);
+        if (xz_aec_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to create XiaozhiAEC instance");
+            return false;
+        }
+        // XiaozhiAEC consumes interleaved M+R upstream and feeds echo-cancelled mono PCM to AFE.
+        input_format = "M";
+    } else {
+        for (int i = 0; i < codec_->input_channels(); ++i) {
+            input_format.push_back('M');
+        }
     }
 
     char* vad_model_name =
@@ -168,12 +196,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         afe_config_init(input_format.c_str(), models_, AFE_TYPE_FD, AFE_MODE_LOW_COST);
     if (afe_config == nullptr) {
         ESP_LOGE(TAG, "Failed to create AFE configuration");
+        if (xz_aec_ != nullptr) {
+            xz_aec_destroy(xz_aec_);
+            xz_aec_ = nullptr;
+        }
         return false;
     }
 
-    afe_config->aec_init = codec_->input_reference();
-    afe_config->aec_mode = AEC_MODE_FD_LOW_COST;
-    afe_config->aec_nlp_level = AEC_NLP_LEVEL_VERYAGGR;
+    // Device-side AEC is handled exclusively by xiaozhi-aec upstream; ESP-SR AEC is disabled.
+    afe_config->aec_init = false;
     afe_config->ns_init = false;
     afe_config->vad_init = kUseAfeForVoiceProcessing;
     afe_config->vad_mode = VAD_MODE_0;
@@ -239,14 +270,15 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         ESP_LOGE(TAG, "Failed to create FD AFE instance");
         afe_iface_ = nullptr;
         afe_data_ = nullptr;
+        if (xz_aec_ != nullptr) {
+            xz_aec_destroy(xz_aec_);
+            xz_aec_ = nullptr;
+        }
         return false;
     }
 
     if (wake_detector_ == WakeDetector::kEspWakeNet) {
         afe_iface_->disable_wakenet(afe_data_);
-    }
-    if (codec_->input_reference()) {
-        afe_iface_->disable_aec(afe_data_);
     }
     afe_iface_->print_pipeline(afe_data_);
 
@@ -263,7 +295,53 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         afe_iface_->destroy(afe_data_);
         afe_data_ = nullptr;
         afe_iface_ = nullptr;
+        if (xz_aec_ != nullptr) {
+            xz_aec_destroy(xz_aec_);
+            xz_aec_ = nullptr;
+        }
         return false;
+    }
+
+    if (xz_aec_ != nullptr) {
+        if (aec_task_stack_ == nullptr) {
+            aec_task_stack_ = static_cast<StackType_t*>(
+                heap_caps_malloc(kProcessingTaskStackSize, MALLOC_CAP_SPIRAM));
+        }
+        if (aec_task_buffer_ == nullptr) {
+            aec_task_buffer_ = static_cast<StaticTask_t*>(
+                heap_caps_malloc(sizeof(StaticTask_t), MALLOC_CAP_INTERNAL));
+        }
+        if (aec_task_stack_ == nullptr || aec_task_buffer_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to allocate XiaozhiAEC task memory");
+            afe_iface_->destroy(afe_data_);
+            afe_data_ = nullptr;
+            afe_iface_ = nullptr;
+            xz_aec_destroy(xz_aec_);
+            xz_aec_ = nullptr;
+            return false;
+        }
+    }
+
+    if (xz_aec_ != nullptr) {
+        aec_stop_.store(false);
+        aec_task_exited_.store(false);
+        aec_task_ = xTaskCreateStaticPinnedToCore(
+            [](void* arg) {
+                auto* engine = static_cast<AfeAudioEngine*>(arg);
+                engine->AecTask();
+                engine->aec_task_exited_.store(true);
+                vTaskDelete(nullptr);
+            },
+            "audio_xzaec", kProcessingTaskStackSize, this, 4, aec_task_stack_, aec_task_buffer_, 1);
+        if (aec_task_ == nullptr) {
+            ESP_LOGE(TAG, "Failed to create XiaozhiAEC task");
+            afe_iface_->destroy(afe_data_);
+            afe_data_ = nullptr;
+            afe_iface_ = nullptr;
+            xz_aec_destroy(xz_aec_);
+            xz_aec_ = nullptr;
+            return false;
+        }
     }
 
     processing_task_ = xTaskCreateStatic(
@@ -278,9 +356,24 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
         ESP_LOGE(TAG, "Failed to create AFE processing task, internal free=%u largest=%u",
                  heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        if (aec_task_ != nullptr) {
+            {
+                std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+                aec_stop_.store(true);
+                aec_cv_.notify_all();
+            }
+            while (!aec_task_exited_.load()) {
+                vTaskDelay(pdMS_TO_TICKS(5));
+            }
+            aec_task_ = nullptr;
+        }
         afe_iface_->destroy(afe_data_);
         afe_data_ = nullptr;
         afe_iface_ = nullptr;
+        if (xz_aec_ != nullptr) {
+            xz_aec_destroy(xz_aec_);
+            xz_aec_ = nullptr;
+        }
         return false;
     }
 
@@ -290,7 +383,8 @@ bool AfeAudioEngine::Initialize(AudioCodec* codec, int frame_duration_ms,
             : (wake_detector_ == WakeDetector::kEspWakeNet
                    ? "WakeNet"
                    : (wake_detector_ == WakeDetector::kEspMultiNet ? "MultiNet" : "none"));
-    ESP_LOGI(TAG, "Initialized FD AFE, detector: %s, NS: off, feed: %d, fetch: %d", detector,
+    ESP_LOGI(TAG, "Initialized FD AFE, AEC: %s, detector: %s, NS: off, feed: %d, fetch: %d",
+             xz_aec_ != nullptr ? "XiaozhiAEC" : "off", detector,
              afe_iface_->get_feed_chunksize(afe_data_), afe_iface_->get_fetch_chunksize(afe_data_));
     ESP_LOGI(TAG, "After AFE create: free=%u min=%u largest=%u",
              heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
@@ -310,6 +404,24 @@ void AfeAudioEngine::Feed(std::vector<int16_t>&& data) {
 
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0) {
+        return;
+    }
+    if (xz_aec_ != nullptr) {
+        const size_t channels = static_cast<size_t>(codec_->input_channels());
+        const size_t max_buffered = 1600 * channels;  // Bound queue to <= 100 ms
+        if (input_buffer_.size() + data.size() > max_buffered) {
+            const size_t excess = (input_buffer_.size() + data.size()) - max_buffered;
+            const size_t drop = ((excess + channels - 1) / channels) * channels;
+            if (drop < input_buffer_.size()) {
+                input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + drop);
+            } else {
+                input_buffer_.clear();
+            }
+        }
+        input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
+        if (input_buffer_.size() >= static_cast<size_t>(xz_aec_get_chunksize(xz_aec_)) * channels) {
+            aec_cv_.notify_one();
+        }
         return;
     }
     input_buffer_.insert(input_buffer_.end(), data.begin(), data.end());
@@ -360,7 +472,6 @@ void AfeAudioEngine::EnableDeviceAec(bool enable) {
     if (enable && (codec_ == nullptr || !codec_->input_reference())) {
         ESP_LOGW(TAG, "Device AEC requires a playback reference channel");
     }
-    UpdateAecState();
 }
 
 bool AfeAudioEngine::HasWakeWord() const { return wake_detector_ != WakeDetector::kNone; }
@@ -446,6 +557,8 @@ void AfeAudioEngine::UpdateActiveState() {
                                  (kUseAfeForVoiceProcessing && (bits & kVoiceProcessingEnabled)));
     if (afe_active) {
         xEventGroupSetBits(event_group_, kAfeActive);
+        std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+        aec_cv_.notify_one();
     } else {
         xEventGroupClearBits(event_group_, kAfeActive);
         control_generation_.fetch_add(1);
@@ -467,13 +580,6 @@ void AfeAudioEngine::UpdateActiveState() {
     afe_control_dirty_ = true;
 }
 
-void AfeAudioEngine::UpdateAecState() {
-    if (afe_data_ == nullptr || codec_ == nullptr || !codec_->input_reference()) {
-        return;
-    }
-    afe_control_dirty_ = true;
-}
-
 void AfeAudioEngine::ApplyAfeControls() {
     EventBits_t bits = xEventGroupGetBits(event_group_);
     if (wake_detector_ == WakeDetector::kEspWakeNet) {
@@ -481,15 +587,6 @@ void AfeAudioEngine::ApplyAfeControls() {
             afe_iface_->enable_wakenet(afe_data_);
         } else {
             afe_iface_->disable_wakenet(afe_data_);
-        }
-    }
-    if (codec_->input_reference()) {
-        const bool enable_aec = (bits & kWakeWordEnabled) ||
-                                (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
-        if (enable_aec) {
-            afe_iface_->enable_aec(afe_data_);
-        } else {
-            afe_iface_->disable_aec(afe_data_);
         }
     }
 }
@@ -500,9 +597,90 @@ void AfeAudioEngine::ApplyPendingReset() {
     }
     // Discard audio recorded before (re)activation. Holding input_buffer_mutex_
     // serializes the reset against Feed(); fetch/reset both run in this task.
+    if (xz_aec_ != nullptr) {
+        std::lock_guard<std::mutex> feed_lock(afe_feed_mutex_);
+        {
+            std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+            input_buffer_.clear();
+        }
+        aec_reset_pending_.store(true);
+        afe_iface_->reset_buffer(afe_data_);
+        return;
+    }
     std::lock_guard<std::mutex> lock(input_buffer_mutex_);
     input_buffer_.clear();
     afe_iface_->reset_buffer(afe_data_);
+}
+
+void AfeAudioEngine::AecTask() {
+    const size_t chunk = static_cast<size_t>(xz_aec_get_chunksize(xz_aec_));
+    const size_t channels = static_cast<size_t>(codec_->input_channels());
+    const size_t interleaved_chunk = chunk * channels;
+    const size_t afe_feed_chunk = static_cast<size_t>(afe_iface_->get_feed_chunksize(afe_data_));
+
+    std::vector<int16_t> raw_chunk(interleaved_chunk);
+    std::vector<int16_t> mic_buf(chunk);
+    std::vector<int16_t> ref_buf(chunk);
+    std::vector<int16_t> out_buf(chunk);
+    std::vector<int16_t> mono_buf;
+    mono_buf.reserve(afe_feed_chunk + chunk);
+    bool last_aec_on = false;
+
+    while (!aec_stop_.load()) {
+        {
+            std::unique_lock<std::mutex> lock(input_buffer_mutex_);
+            aec_cv_.wait(lock, [this, interleaved_chunk]() {
+                return aec_stop_.load() || ((xEventGroupGetBits(event_group_) & kAfeActive) != 0 &&
+                                            input_buffer_.size() >= interleaved_chunk);
+            });
+            if (aec_stop_.load()) {
+                break;
+            }
+            if ((xEventGroupGetBits(event_group_) & kAfeActive) == 0 ||
+                input_buffer_.size() < interleaved_chunk) {
+                continue;
+            }
+            memcpy(raw_chunk.data(), input_buffer_.data(), interleaved_chunk * sizeof(int16_t));
+            input_buffer_.erase(input_buffer_.begin(), input_buffer_.begin() + interleaved_chunk);
+        }
+
+        if (aec_reset_pending_.exchange(false)) {
+            xz_aec_reset(xz_aec_);
+            mono_buf.clear();
+            last_aec_on = false;
+        }
+
+        for (size_t i = 0; i < chunk; ++i) {
+            mic_buf[i] = raw_chunk[i * channels];
+            ref_buf[i] = raw_chunk[i * channels + (channels - 1)];
+        }
+
+        EventBits_t bits = xEventGroupGetBits(event_group_);
+        const bool aec_on = (bits & kWakeWordEnabled) ||
+                            (device_aec_enabled_.load() && (bits & kVoiceProcessingEnabled));
+        if (aec_on) {
+            if (!last_aec_on) {
+                xz_aec_reset(xz_aec_);
+            }
+            xz_aec_process(xz_aec_, mic_buf.data(), ref_buf.data(), out_buf.data());
+        } else {
+            memcpy(out_buf.data(), mic_buf.data(), chunk * sizeof(int16_t));
+        }
+        last_aec_on = aec_on;
+
+        mono_buf.insert(mono_buf.end(), out_buf.begin(), out_buf.end());
+        while (mono_buf.size() >= afe_feed_chunk) {
+            std::lock_guard<std::mutex> feed_lock(afe_feed_mutex_);
+            if (aec_reset_pending_.load()) {
+                mono_buf.clear();
+                break;
+            }
+            if ((xEventGroupGetBits(event_group_) & kAfeActive) != 0) {
+                afe_iface_->feed(afe_data_, mono_buf.data());
+            }
+            mono_buf.erase(mono_buf.begin(), mono_buf.begin() + afe_feed_chunk);
+        }
+    }
 }
 
 void AfeAudioEngine::ProcessingTask() {
@@ -659,61 +837,58 @@ void AfeAudioEngine::EncodeWakeWordData() {
     wake_word_encode_task_ = xTaskCreateStatic(
         [](void* arg) {
             auto* engine = static_cast<AfeAudioEngine*>(arg);
-            auto start_time = esp_timer_get_time();
-            esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
-            void* encoder_handle = nullptr;
-            auto ret =
-                esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &encoder_handle);
-            if (encoder_handle == nullptr) {
-                ESP_LOGE(TAG, "Failed to create wake-word encoder: %d", ret);
-                engine->wake_word_audio_cache_.Clear();
-                {
-                    std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
-                    engine->wake_word_opus_.emplace_back();
-                    engine->wake_word_cv_.notify_all();
-                }
-                vTaskDelete(nullptr);
-                return;
-            }
+            {
+                // Destroy stack-local RAII buffers before vTaskDelete skips stack unwinding.
+                auto start_time = esp_timer_get_time();
+                esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
+                void* encoder_handle = nullptr;
+                auto ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t),
+                                             &encoder_handle);
+                if (encoder_handle != nullptr) {
+                    int frame_size = 0;
+                    int outbuf_size = 0;
+                    esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
+                    frame_size /= sizeof(int16_t);
+                    int packets = 0;
+                    std::vector<int16_t> input(frame_size);
+                    esp_audio_enc_in_frame_t in = {};
+                    esp_audio_enc_out_frame_t out = {};
 
-            int frame_size = 0;
-            int outbuf_size = 0;
-            esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
-            frame_size /= sizeof(int16_t);
-            int packets = 0;
-            std::vector<int16_t> input(frame_size);
-            esp_audio_enc_in_frame_t in = {};
-            esp_audio_enc_out_frame_t out = {};
+                    const size_t cached_samples = engine->wake_word_audio_cache_.Size();
+                    for (size_t offset = 0;
+                         offset + static_cast<size_t>(frame_size) <= cached_samples;
+                         offset += frame_size) {
+                        if (engine->wake_word_audio_cache_.Read(offset, input.data(), frame_size) !=
+                            static_cast<size_t>(frame_size)) {
+                            break;
+                        }
+                        std::vector<uint8_t> opus_buf(outbuf_size);
+                        in.buffer = reinterpret_cast<uint8_t*>(input.data());
+                        in.len = frame_size * sizeof(int16_t);
+                        out.buffer = opus_buf.data();
+                        out.len = outbuf_size;
+                        out.encoded_bytes = 0;
+                        ret = esp_opus_enc_process(encoder_handle, &in, &out);
+                        if (ret == ESP_AUDIO_ERR_OK) {
+                            std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
+                            engine->wake_word_opus_.emplace_back(
+                                opus_buf.data(), opus_buf.data() + out.encoded_bytes);
+                            engine->wake_word_cv_.notify_all();
+                            ++packets;
+                        } else {
+                            ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
+                        }
+                    }
 
-            const size_t cached_samples = engine->wake_word_audio_cache_.Size();
-            for (size_t offset = 0; offset + static_cast<size_t>(frame_size) <= cached_samples;
-                 offset += frame_size) {
-                if (engine->wake_word_audio_cache_.Read(offset, input.data(), frame_size) !=
-                    static_cast<size_t>(frame_size)) {
-                    break;
-                }
-                std::vector<uint8_t> opus_buf(outbuf_size);
-                in.buffer = reinterpret_cast<uint8_t*>(input.data());
-                in.len = frame_size * sizeof(int16_t);
-                out.buffer = opus_buf.data();
-                out.len = outbuf_size;
-                out.encoded_bytes = 0;
-                ret = esp_opus_enc_process(encoder_handle, &in, &out);
-                if (ret == ESP_AUDIO_ERR_OK) {
-                    std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
-                    engine->wake_word_opus_.emplace_back(opus_buf.data(),
-                                                         opus_buf.data() + out.encoded_bytes);
-                    engine->wake_word_cv_.notify_all();
-                    ++packets;
+                    engine->wake_word_audio_cache_.Clear();
+                    esp_opus_enc_close(encoder_handle);
+                    ESP_LOGI(TAG, "Encoded wake word into %d packets in %ld ms", packets,
+                             static_cast<long>((esp_timer_get_time() - start_time) / 1000));
                 } else {
-                    ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
+                    ESP_LOGE(TAG, "Failed to create wake-word encoder: %d", ret);
+                    engine->wake_word_audio_cache_.Clear();
                 }
             }
-
-            engine->wake_word_audio_cache_.Clear();
-            esp_opus_enc_close(encoder_handle);
-            ESP_LOGI(TAG, "Encoded wake word into %d packets in %ld ms", packets,
-                     static_cast<long>((esp_timer_get_time() - start_time) / 1000));
             {
                 std::lock_guard<std::mutex> lock(engine->wake_word_mutex_);
                 engine->wake_word_opus_.emplace_back();

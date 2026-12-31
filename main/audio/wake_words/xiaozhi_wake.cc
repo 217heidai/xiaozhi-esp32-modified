@@ -10,6 +10,8 @@
 
 #include "assets.h"
 #include "audio_service.h"
+#include "runtime/bundle/bundle.h"
+#include "settings.h"
 
 #define TAG "XiaozhiWake"
 
@@ -138,59 +140,39 @@ void XiaozhiWake::SyncKeywordsToDecoderLocked() {
                          static_cast<int>(kw_ptrs_.size()));
 }
 
-bool XiaozhiWake::ParseAssetsConfig(AssetsConfig& out) {
-    out = AssetsConfig{};
-    auto& assets = Assets::GetInstance();
-    void* ptr = nullptr;
-    size_t size = 0;
-    if (!assets.GetAssetData("index.json", ptr, size)) {
-        return false;
-    }
-    cJSON* root = cJSON_ParseWithLength(static_cast<const char*>(ptr), size);
-    if (root == nullptr) {
-        return false;
-    }
-    cJSON* xz = cJSON_GetObjectItem(root, "xiaozhi_wake");
-    if (!cJSON_IsObject(xz)) {
-        xz = cJSON_GetObjectItem(root, "xz_kws");
-    }
-    if (!cJSON_IsObject(xz)) {
-        cJSON_Delete(root);
-        return false;
-    }
+namespace {
 
-    cJSON* model_item = cJSON_GetObjectItem(xz, "model");
-    if (!cJSON_IsString(model_item)) {
-        cJSON_Delete(root);
-        return false;
+void ApplyWakeJsonConfig(const cJSON* cfg, XiaozhiWake::AssetsConfig& out,
+                         bool replace_keywords_if_present) {
+    if (!cJSON_IsObject(cfg)) {
+        return;
     }
-    void* mptr = nullptr;
-    size_t msize = 0;
-    if (!assets.GetAssetData(model_item->valuestring, mptr, msize)) {
-        ESP_LOGE(TAG, "Asset model '%s' not found", model_item->valuestring);
-        cJSON_Delete(root);
-        return false;
-    }
-    out.model_blob = mptr;
-    out.model_size = msize;
-
-    // Start from component-calibrated defaults; only expose user-level tuning overrides.
-    xz_wake_default_config(&out.wake_cfg);
     auto& dcfg = out.wake_cfg.decoder;
-    if (cJSON* v = cJSON_GetObjectItem(xz, "sensitivity_offset"); cJSON_IsNumber(v)) {
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "sensitivity_offset");
+        cJSON_IsNumber(v)) {
         dcfg.sensitivity_offset = static_cast<float>(v->valuedouble);
     }
-    if (cJSON* v = cJSON_GetObjectItem(xz, "min_pcm_peak"); cJSON_IsNumber(v)) {
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "min_pcm_peak"); cJSON_IsNumber(v)) {
         out.wake_cfg.min_pcm_peak = (v->valueint > 0) ? v->valueint : 0;
     }
-    if (cJSON* v = cJSON_GetObjectItem(xz, "cross_head_alpha"); cJSON_IsNumber(v)) {
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "cooldown_frames");
+        cJSON_IsNumber(v) && v->valueint >= 0) {
+        dcfg.cooldown_frames = v->valueint;
+    }
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "prefix_defer_frames");
+        cJSON_IsNumber(v) && v->valueint >= 0) {
+        dcfg.prefix_defer_frames = v->valueint;
+    }
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "cross_head_alpha");
+        cJSON_IsNumber(v)) {
         dcfg.cross_head_alpha = static_cast<float>(v->valuedouble);
         out.has_cross_head_alpha = true;
     }
-    if (cJSON* v = cJSON_GetObjectItem(xz, "enable_fuzzy"); cJSON_IsBool(v)) {
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "enable_fuzzy"); cJSON_IsBool(v)) {
         dcfg.enable_fuzzy = cJSON_IsTrue(v) ? 1 : 0;
     }
-    if (cJSON* v = cJSON_GetObjectItem(xz, "language_mode"); cJSON_IsString(v)) {
+    if (const cJSON* v = cJSON_GetObjectItemCaseSensitive(cfg, "language_mode");
+        cJSON_IsString(v)) {
         if (strcmp(v->valuestring, "zh") == 0 || strcmp(v->valuestring, "zh_only") == 0) {
             dcfg.active_head_mask = (1u << 0);
         } else if (strcmp(v->valuestring, "en") == 0 || strcmp(v->valuestring, "en_only") == 0) {
@@ -202,55 +184,197 @@ bool XiaozhiWake::ParseAssetsConfig(AssetsConfig& out) {
         }
     }
 
-    cJSON* kws = cJSON_GetObjectItem(xz, "keywords");
-    if (cJSON_IsArray(kws)) {
-        int n = cJSON_GetArraySize(kws);
-        for (int i = 0; i < n; ++i) {
-            cJSON* kw = cJSON_GetArrayItem(kws, i);
-            cJSON* text = cJSON_GetObjectItem(kw, "text");
-            cJSON* toks = cJSON_GetObjectItem(kw, "tokens");
-            if (!cJSON_IsString(text) || !cJSON_IsArray(toks)) {
-                continue;
-            }
-            if (cJSON* en = cJSON_GetObjectItem(kw, "enabled");
-                cJSON_IsBool(en) && !cJSON_IsTrue(en)) {
-                continue;
-            }
-            KeywordSpec spec;
-            spec.text = text->valuestring;
-            if (cJSON* thr = cJSON_GetObjectItem(kw, "threshold"); cJSON_IsNumber(thr)) {
-                spec.threshold = static_cast<float>(thr->valuedouble);
-            }
-            int nt = cJSON_GetArraySize(toks);
+    const cJSON* kws = cJSON_GetObjectItemCaseSensitive(cfg, "keywords");
+    if (!cJSON_IsArray(kws)) {
+        return;
+    }
+    std::vector<XiaozhiWake::KeywordSpec> parsed;
+    const int n = cJSON_GetArraySize(kws);
+    for (int i = 0; i < n; ++i) {
+        const cJSON* kw = cJSON_GetArrayItem(kws, i);
+        const cJSON* text = cJSON_GetObjectItemCaseSensitive(kw, "text");
+        const cJSON* toks = cJSON_GetObjectItemCaseSensitive(kw, "tokens");
+        const cJSON* pron = cJSON_GetObjectItemCaseSensitive(kw, "pronunciation");
+        if (!cJSON_IsString(text) || (!cJSON_IsArray(toks) && !cJSON_IsString(pron))) {
+            continue;
+        }
+        if (const cJSON* en = cJSON_GetObjectItemCaseSensitive(kw, "enabled");
+            cJSON_IsBool(en) && !cJSON_IsTrue(en)) {
+            continue;
+        }
+        XiaozhiWake::KeywordSpec spec;
+        spec.text = text->valuestring;
+        if (const cJSON* thr = cJSON_GetObjectItemCaseSensitive(kw, "threshold");
+            cJSON_IsNumber(thr)) {
+            spec.threshold = static_cast<float>(thr->valuedouble);
+        }
+        if (const cJSON* sens = cJSON_GetObjectItemCaseSensitive(kw, "sensitivity_offset");
+            cJSON_IsNumber(sens)) {
+            spec.sensitivity_offset = static_cast<float>(sens->valuedouble);
+        }
+        bool tokens_valid = true;
+        if (cJSON_IsArray(toks)) {
+            const int nt = cJSON_GetArraySize(toks);
             for (int j = 0; j < nt; ++j) {
-                cJSON* tid = cJSON_GetArrayItem(toks, j);
-                if (cJSON_IsNumber(tid)) {
-                    spec.tokens.push_back(static_cast<uint16_t>(tid->valueint));
+                const cJSON* tid = cJSON_GetArrayItem(toks, j);
+                if (!cJSON_IsNumber(tid) || tid->valueint < 0 ||
+                    tid->valueint >= static_cast<int>(XZ_WAKE_MAX_VOCAB_SIZE)) {
+                    ESP_LOGW(TAG, "Skipping keyword '%s': invalid token id at index %d",
+                             spec.text.c_str(), j);
+                    tokens_valid = false;
+                    break;
                 }
+                spec.tokens.push_back(static_cast<uint16_t>(tid->valueint));
             }
-            if (cJSON* alts = cJSON_GetObjectItem(kw, "alt_tokens"); cJSON_IsArray(alts)) {
-                int na = cJSON_GetArraySize(alts);
-                spec.alt_tokens.resize(spec.tokens.size());
-                for (int j = 0; j < na && j < static_cast<int>(spec.tokens.size()); ++j) {
-                    cJSON* row = cJSON_GetArrayItem(alts, j);
-                    if (cJSON_IsArray(row)) {
-                        int nr = cJSON_GetArraySize(row);
-                        for (int r = 0; r < nr; ++r) {
-                            cJSON* aid = cJSON_GetArrayItem(row, r);
-                            if (cJSON_IsNumber(aid)) {
-                                spec.alt_tokens[j].push_back(static_cast<uint16_t>(aid->valueint));
-                            }
+        } else {
+            uint16_t parsed_toks[XZ_WAKE_MAX_KW_TOKENS] = {};
+            const int nt = xz_wake_parse_pronunciation(pron->valuestring, parsed_toks,
+                                                       XZ_WAKE_MAX_KW_TOKENS);
+            if (nt <= 0) {
+                ESP_LOGW(TAG, "Skipping keyword '%s': invalid pronunciation '%s' (rc=%d)",
+                         spec.text.c_str(), pron->valuestring, nt);
+                continue;
+            }
+            spec.tokens.assign(parsed_toks, parsed_toks + nt);
+            if (out.wake_cfg.decoder.enable_fuzzy) {
+                uint16_t alt_buf[XZ_WAKE_MAX_KW_TOKENS * XZ_WAKE_MAX_ALT_TOKENS] = {};
+                uint8_t alt_cnt[XZ_WAKE_MAX_KW_TOKENS] = {};
+                if (xz_wake_expand_fuzzy_alts(parsed_toks, nt, alt_buf, alt_cnt,
+                                              XZ_WAKE_MAX_ALT_TOKENS) > 0) {
+                    spec.alt_tokens.resize(nt);
+                    for (int j = 0; j < nt; ++j) {
+                        for (int a = 0; a < alt_cnt[j]; ++a) {
+                            spec.alt_tokens[j].push_back(alt_buf[j * XZ_WAKE_MAX_ALT_TOKENS + a]);
                         }
                     }
                 }
             }
-            if (!spec.tokens.empty()) {
-                out.keywords.push_back(std::move(spec));
+        }
+        if (!tokens_valid || spec.tokens.empty()) {
+            continue;
+        }
+        if (const cJSON* alts = cJSON_GetObjectItemCaseSensitive(kw, "alt_tokens");
+            cJSON_IsArray(alts)) {
+            const int na = cJSON_GetArraySize(alts);
+            spec.alt_tokens.clear();
+            spec.alt_tokens.resize(spec.tokens.size());
+            for (int j = 0; j < na && j < static_cast<int>(spec.tokens.size()); ++j) {
+                const cJSON* row = cJSON_GetArrayItem(alts, j);
+                if (cJSON_IsArray(row)) {
+                    const int nr = cJSON_GetArraySize(row);
+                    for (int r = 0; r < nr; ++r) {
+                        const cJSON* aid = cJSON_GetArrayItem(row, r);
+                        if (cJSON_IsNumber(aid) && aid->valueint > 0 &&
+                            aid->valueint < static_cast<int>(XZ_WAKE_MAX_VOCAB_SIZE)) {
+                            spec.alt_tokens[j].push_back(static_cast<uint16_t>(aid->valueint));
+                        }
+                    }
+                }
             }
         }
+        parsed.push_back(std::move(spec));
+    }
+    if (!parsed.empty() || !replace_keywords_if_present) {
+        out.keywords = std::move(parsed);
+    }
+}
+
+void ApplyNvsWakeOverrides(XiaozhiWake::AssetsConfig& out) {
+    Settings settings("xiaozhi_wake", false);
+    const std::string raw = settings.GetString("config");
+    if (raw.empty()) {
+        return;
+    }
+    cJSON* root = cJSON_ParseWithLength(raw.data(), raw.size());
+    if (!cJSON_IsObject(root)) {
+        ESP_LOGW(TAG, "Ignoring invalid JSON in NVS xiaozhi_wake/config");
+        cJSON_Delete(root);
+        return;
+    }
+    const cJSON* version = cJSON_GetObjectItemCaseSensitive(root, "v");
+    if (version != nullptr && (!cJSON_IsNumber(version) || version->valueint != 1)) {
+        ESP_LOGW(TAG, "Ignoring unsupported NVS xiaozhi_wake/config version");
+        cJSON_Delete(root);
+        return;
+    }
+    ApplyWakeJsonConfig(root, out, true);
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "Applied NVS xiaozhi_wake/config overrides (%zu keywords)", out.keywords.size());
+}
+
+}  // namespace
+
+bool XiaozhiWake::ParseAssetsConfig(AssetsConfig& out) {
+    out = AssetsConfig{};
+    xz_wake_default_config(&out.wake_cfg);
+
+    auto& assets = Assets::GetInstance();
+    const void* bundle_ptr = nullptr;
+    size_t bundle_size = 0;
+
+    // 1. BundleFS path: load `wake` Bundle (model.xzwk + meta.defaults).
+    if (assets.GetBundleData("wake", bundle_ptr, bundle_size)) {
+        bundle_t bundle{};
+        if (!bundle_open(bundle_ptr, bundle_size, &bundle)) {
+            ESP_LOGE(TAG, "Invalid wake bundle");
+            return false;
+        }
+        const cJSON* meta = bundle_meta(&bundle);
+        const cJSON* engine =
+            meta != nullptr ? cJSON_GetObjectItemCaseSensitive(meta, "engine") : nullptr;
+        if (!cJSON_IsString(engine) || strcmp(engine->valuestring, "xiaozhi_wake") != 0) {
+            bundle_close(&bundle);
+            return false;
+        }
+        bundle_entry_t model_entry{};
+        if (!bundle_find_entry(&bundle, "model.xzwk", &model_entry) || model_entry.size == 0U) {
+            ESP_LOGE(TAG, "Entry 'model.xzwk' not found in wake bundle");
+            bundle_close(&bundle);
+            return false;
+        }
+        out.model_blob = model_entry.data;
+        out.model_size = model_entry.size;
+        ApplyWakeJsonConfig(cJSON_GetObjectItemCaseSensitive(meta, "defaults"), out, false);
+        bundle_close(&bundle);
+    } else {
+        // 2. Legacy assets.bin path: read index.json.
+        void* ptr = nullptr;
+        size_t size = 0;
+        if (!assets.GetAssetData("index.json", ptr, size)) {
+            return false;
+        }
+        cJSON* root = cJSON_ParseWithLength(static_cast<const char*>(ptr), size);
+        if (root == nullptr) {
+            return false;
+        }
+        cJSON* xz = cJSON_GetObjectItem(root, "xiaozhi_wake");
+        if (!cJSON_IsObject(xz)) {
+            xz = cJSON_GetObjectItem(root, "xz_kws");
+        }
+        if (!cJSON_IsObject(xz)) {
+            cJSON_Delete(root);
+            return false;
+        }
+        cJSON* model_item = cJSON_GetObjectItem(xz, "model");
+        if (!cJSON_IsString(model_item)) {
+            cJSON_Delete(root);
+            return false;
+        }
+        void* mptr = nullptr;
+        size_t msize = 0;
+        if (!assets.GetAssetData(model_item->valuestring, mptr, msize)) {
+            ESP_LOGE(TAG, "Asset model '%s' not found", model_item->valuestring);
+            cJSON_Delete(root);
+            return false;
+        }
+        out.model_blob = mptr;
+        out.model_size = msize;
+        ApplyWakeJsonConfig(xz, out, false);
+        cJSON_Delete(root);
     }
 
-    cJSON_Delete(root);
+    // 3. Apply user NVS overrides (highest priority on both BundleFS and legacy assets.bin).
+    ApplyNvsWakeOverrides(out);
     return !out.keywords.empty();
 }
 
@@ -289,6 +413,7 @@ bool XiaozhiWake::InitializeWithConfig(AudioCodec* codec, const AssetsConfig& co
     const auto* raw_hdr = static_cast<const xz_wake_model_header_t*>(active_blob);
     if (config.model_size >= sizeof(xz_wake_model_header_t) && raw_hdr->ch < 96) {
         eff_cfg.decoder.en_min_token_floor = -6.2f;
+        eff_cfg.decoder.zh3_min_token_floor = -5.0f;
         if (!config.has_cross_head_alpha) {
             eff_cfg.decoder.cross_head_alpha = 0.35f;
         }
@@ -320,11 +445,12 @@ bool XiaozhiWake::InitializeWithConfig(AudioCodec* codec, const AssetsConfig& co
                 alt_cnt[j] = static_cast<uint8_t>(c);
             }
             ok = AppendKeywordSlotLocked(kw.text, kw.tokens.data(), nt, alt_buf, alt_cnt,
-                                         XZ_WAKE_MAX_ALT_TOKENS, kw.threshold, 0.0f, false, true,
-                                         &kw_bytes);
+                                         XZ_WAKE_MAX_ALT_TOKENS, kw.threshold,
+                                         kw.sensitivity_offset, false, true, &kw_bytes);
         } else {
             ok = AppendKeywordSlotLocked(kw.text, kw.tokens.data(), nt, nullptr, nullptr, 0,
-                                         kw.threshold, 0.0f, false, true, &kw_bytes);
+                                         kw.threshold, kw.sensitivity_offset, false, true,
+                                         &kw_bytes);
         }
         if (!ok) {
             ESP_LOGW(TAG, "Skipped invalid keyword '%s' (n_tokens=%d)", kw.text.c_str(), nt);
@@ -645,62 +771,58 @@ void XiaozhiWake::EncodeWakeWordData() {
     wake_word_encode_task_ = xTaskCreateStatic(
         [](void* arg) {
             auto* self = static_cast<XiaozhiWake*>(arg);
-            auto start_time = esp_timer_get_time();
-            esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
-            void* encoder_handle = nullptr;
-            auto ret =
-                esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t), &encoder_handle);
-            if (encoder_handle == nullptr) {
-                ESP_LOGE(TAG, "Failed to create wake-word Opus encoder: %d", ret);
-                self->wake_word_audio_cache_.Clear();
-                {
-                    std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
-                    self->wake_word_opus_.emplace_back();
-                    self->wake_word_encode_task_running_ = false;
-                    self->wake_word_cv_.notify_all();
-                }
-                vTaskDelete(nullptr);
-                return;
-            }
+            {
+                // Destroy stack-local RAII buffers before signaling completion and vTaskDelete.
+                auto start_time = esp_timer_get_time();
+                esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
+                void* encoder_handle = nullptr;
+                auto ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t),
+                                             &encoder_handle);
+                if (encoder_handle != nullptr) {
+                    int frame_size = 0;
+                    int outbuf_size = 0;
+                    esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
+                    frame_size /= sizeof(int16_t);
+                    int packets = 0;
+                    std::vector<int16_t> input(frame_size);
+                    esp_audio_enc_in_frame_t in = {};
+                    esp_audio_enc_out_frame_t out = {};
 
-            int frame_size = 0;
-            int outbuf_size = 0;
-            esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
-            frame_size /= sizeof(int16_t);
-            int packets = 0;
-            std::vector<int16_t> input(frame_size);
-            esp_audio_enc_in_frame_t in = {};
-            esp_audio_enc_out_frame_t out = {};
+                    const size_t cached_samples = self->wake_word_audio_cache_.Size();
+                    for (size_t offset = 0;
+                         offset + static_cast<size_t>(frame_size) <= cached_samples;
+                         offset += frame_size) {
+                        if (self->wake_word_audio_cache_.Read(offset, input.data(), frame_size) !=
+                            static_cast<size_t>(frame_size)) {
+                            break;
+                        }
+                        std::vector<uint8_t> opus_buf(outbuf_size);
+                        in.buffer = reinterpret_cast<uint8_t*>(input.data());
+                        in.len = frame_size * sizeof(int16_t);
+                        out.buffer = opus_buf.data();
+                        out.len = outbuf_size;
+                        out.encoded_bytes = 0;
+                        ret = esp_opus_enc_process(encoder_handle, &in, &out);
+                        if (ret == ESP_AUDIO_ERR_OK) {
+                            std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
+                            self->wake_word_opus_.emplace_back(opus_buf.data(),
+                                                               opus_buf.data() + out.encoded_bytes);
+                            self->wake_word_cv_.notify_all();
+                            ++packets;
+                        } else {
+                            ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
+                        }
+                    }
 
-            const size_t cached_samples = self->wake_word_audio_cache_.Size();
-            for (size_t offset = 0; offset + static_cast<size_t>(frame_size) <= cached_samples;
-                 offset += frame_size) {
-                if (self->wake_word_audio_cache_.Read(offset, input.data(), frame_size) !=
-                    static_cast<size_t>(frame_size)) {
-                    break;
-                }
-                std::vector<uint8_t> opus_buf(outbuf_size);
-                in.buffer = reinterpret_cast<uint8_t*>(input.data());
-                in.len = frame_size * sizeof(int16_t);
-                out.buffer = opus_buf.data();
-                out.len = outbuf_size;
-                out.encoded_bytes = 0;
-                ret = esp_opus_enc_process(encoder_handle, &in, &out);
-                if (ret == ESP_AUDIO_ERR_OK) {
-                    std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
-                    self->wake_word_opus_.emplace_back(opus_buf.data(),
-                                                       opus_buf.data() + out.encoded_bytes);
-                    self->wake_word_cv_.notify_all();
-                    ++packets;
+                    self->wake_word_audio_cache_.Clear();
+                    esp_opus_enc_close(encoder_handle);
+                    ESP_LOGI(TAG, "Encoded wake word into %d Opus packets in %ld ms", packets,
+                             static_cast<long>((esp_timer_get_time() - start_time) / 1000));
                 } else {
-                    ESP_LOGE(TAG, "Failed to encode wake-word audio: %d", ret);
+                    ESP_LOGE(TAG, "Failed to create wake-word Opus encoder: %d", ret);
+                    self->wake_word_audio_cache_.Clear();
                 }
             }
-
-            self->wake_word_audio_cache_.Clear();
-            esp_opus_enc_close(encoder_handle);
-            ESP_LOGI(TAG, "Encoded wake word into %d Opus packets in %ld ms", packets,
-                     static_cast<long>((esp_timer_get_time() - start_time) / 1000));
             {
                 std::lock_guard<std::mutex> lock(self->wake_word_mutex_);
                 self->wake_word_opus_.emplace_back();

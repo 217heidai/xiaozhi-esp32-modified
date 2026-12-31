@@ -1,6 +1,7 @@
 #include "esp_multinet.h"
 #include "assets.h"
 #include "audio_service.h"
+#include "runtime/bundle/bundle.h"
 #include "system_info.h"
 
 #include <esp_log.h>
@@ -33,25 +34,14 @@ EspMultiNet::~EspMultiNet() {
 }
 
 void EspMultiNet::ParseWakenetModelConfig() {
-    // Read index.json
-    auto& assets = Assets::GetInstance();
-    void* ptr = nullptr;
-    size_t size = 0;
-    if (!assets.GetAssetData("index.json", ptr, size)) {
-        ESP_LOGE(TAG, "Failed to read index.json");
-        return;
-    }
-    cJSON* root = cJSON_ParseWithLength(static_cast<char*>(ptr), size);
-    if (root == nullptr) {
-        ESP_LOGE(TAG, "Failed to parse index.json");
-        return;
-    }
-    cJSON* multinet_model = cJSON_GetObjectItem(root, "multinet_model");
-    if (cJSON_IsObject(multinet_model)) {
-        cJSON* language = cJSON_GetObjectItem(multinet_model, "language");
-        cJSON* duration = cJSON_GetObjectItem(multinet_model, "duration");
-        cJSON* threshold = cJSON_GetObjectItem(multinet_model, "threshold");
-        cJSON* commands = cJSON_GetObjectItem(multinet_model, "commands");
+    auto apply_multinet_json = [this](const cJSON* multinet_model) {
+        if (!cJSON_IsObject(multinet_model)) {
+            return;
+        }
+        const cJSON* language = cJSON_GetObjectItem(multinet_model, "language");
+        const cJSON* duration = cJSON_GetObjectItem(multinet_model, "duration");
+        const cJSON* threshold = cJSON_GetObjectItem(multinet_model, "threshold");
+        const cJSON* commands = cJSON_GetObjectItem(multinet_model, "commands");
         if (cJSON_IsString(language)) {
             language_ = language->valuestring;
         }
@@ -63,11 +53,11 @@ void EspMultiNet::ParseWakenetModelConfig() {
         }
         if (cJSON_IsArray(commands)) {
             for (int i = 0; i < cJSON_GetArraySize(commands); i++) {
-                cJSON* command = cJSON_GetArrayItem(commands, i);
+                const cJSON* command = cJSON_GetArrayItem(commands, i);
                 if (cJSON_IsObject(command)) {
-                    cJSON* command_name = cJSON_GetObjectItem(command, "command");
-                    cJSON* text = cJSON_GetObjectItem(command, "text");
-                    cJSON* action = cJSON_GetObjectItem(command, "action");
+                    const cJSON* command_name = cJSON_GetObjectItem(command, "command");
+                    const cJSON* text = cJSON_GetObjectItem(command, "text");
+                    const cJSON* action = cJSON_GetObjectItem(command, "action");
                     if (cJSON_IsString(command_name) && cJSON_IsString(text) &&
                         cJSON_IsString(action)) {
                         commands_.push_back(
@@ -78,7 +68,36 @@ void EspMultiNet::ParseWakenetModelConfig() {
                 }
             }
         }
+    };
+
+    auto& assets = Assets::GetInstance();
+    const void* bundle_ptr = nullptr;
+    size_t bundle_size = 0;
+    if (assets.GetBundleData("wake", bundle_ptr, bundle_size)) {
+        bundle_t bundle{};
+        if (bundle_open(bundle_ptr, bundle_size, &bundle)) {
+            const cJSON* meta = bundle_meta(&bundle);
+            if (meta != nullptr) {
+                apply_multinet_json(cJSON_GetObjectItemCaseSensitive(meta, "multinet"));
+            }
+            bundle_close(&bundle);
+        }
+        return;
     }
+
+    // Legacy assets.bin fallback: read index.json
+    void* ptr = nullptr;
+    size_t size = 0;
+    if (!assets.GetAssetData("index.json", ptr, size)) {
+        ESP_LOGE(TAG, "Failed to read index.json");
+        return;
+    }
+    cJSON* root = cJSON_ParseWithLength(static_cast<char*>(ptr), size);
+    if (root == nullptr) {
+        ESP_LOGE(TAG, "Failed to parse index.json");
+        return;
+    }
+    apply_multinet_json(cJSON_GetObjectItem(root, "multinet_model"));
     cJSON_Delete(root);
 }
 
@@ -120,7 +139,16 @@ bool EspMultiNet::Initialize(AudioCodec* codec, srmodel_list_t* models_list) {
     }
 
     multinet_ = esp_mn_handle_from_name(mn_name_);
+    if (multinet_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to get multinet handle for model: %s", mn_name_);
+        return false;
+    }
     multinet_model_data_ = multinet_->create(mn_name_, duration_);
+    if (multinet_model_data_ == nullptr) {
+        ESP_LOGE(TAG, "Failed to create multinet model data for model: %s", mn_name_);
+        multinet_ = nullptr;
+        return false;
+    }
     multinet_->set_det_threshold(multinet_model_data_, threshold_);
     input_buffer_.reserve(multinet_->get_samp_chunksize(multinet_model_data_));
     esp_mn_commands_clear();
@@ -184,7 +212,7 @@ void EspMultiNet::FeedSamples(const int16_t* data, size_t samples, bool mono) {
     }
 
     // If input channels is 2, we need to fetch the left channel data
-    if (!mono && codec_->input_channels() > 1) {
+    if (!mono && codec_ != nullptr && codec_->input_channels() > 1) {
         for (size_t i = 0; i < samples; i += codec_->input_channels()) {
             input_buffer_.push_back(data[i]);
         }
@@ -193,7 +221,10 @@ void EspMultiNet::FeedSamples(const int16_t* data, size_t samples, bool mono) {
     }
 
     int chunksize = multinet_->get_samp_chunksize(multinet_model_data_);
-    while (input_buffer_.size() >= chunksize) {
+    if (chunksize <= 0) {
+        return;
+    }
+    while (input_buffer_.size() >= static_cast<size_t>(chunksize)) {
 #if CONFIG_SEND_WAKE_WORD_DATA
         wake_word_audio_cache_.Store(input_buffer_.data(), chunksize);
 #endif
@@ -202,17 +233,25 @@ void EspMultiNet::FeedSamples(const int16_t* data, size_t samples, bool mono) {
 
         if (mn_state == ESP_MN_STATE_DETECTED) {
             esp_mn_results_t* mn_result = multinet_->get_results(multinet_model_data_);
-            for (int i = 0; i < mn_result->num && running_; i++) {
-                ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
-                         mn_result->command_id[i], mn_result->string, mn_result->prob[i]);
-                auto& command = commands_[mn_result->command_id[i] - 1];
-                if (command.action == "wake") {
-                    last_detected_wake_word_ = command.text;
-                    running_ = false;
-                    input_buffer_.clear();
+            if (mn_result != nullptr) {
+                for (int i = 0; i < mn_result->num && running_; i++) {
+                    int command_id = mn_result->command_id[i];
+                    if (command_id < 1 || static_cast<size_t>(command_id) > commands_.size()) {
+                        ESP_LOGW(TAG, "Ignoring out-of-range multinet command_id=%d (commands=%u)",
+                                 command_id, static_cast<unsigned>(commands_.size()));
+                        continue;
+                    }
+                    ESP_LOGI(TAG, "Custom wake word detected: command_id=%d, string=%s, prob=%f",
+                             command_id, mn_result->string, mn_result->prob[i]);
+                    auto& command = commands_[command_id - 1];
+                    if (command.action == "wake") {
+                        last_detected_wake_word_ = command.text;
+                        running_ = false;
+                        input_buffer_.clear();
 
-                    if (wake_word_detected_callback_) {
-                        wake_word_detected_callback_(last_detected_wake_word_);
+                        if (wake_word_detected_callback_) {
+                            wake_word_detected_callback_(last_detected_wake_word_);
+                        }
                     }
                 }
             }
@@ -254,67 +293,67 @@ void EspMultiNet::EncodeWakeWordData() {
         [](void* arg) {
             auto this_ = (EspMultiNet*)arg;
             {
+                // Destroy stack-local RAII buffers before signaling completion and vTaskDelete.
                 auto start_time = esp_timer_get_time();
                 // Create encoder
                 esp_opus_enc_config_t opus_enc_cfg = AS_OPUS_ENC_CONFIG();
                 void* encoder_handle = nullptr;
                 auto ret = esp_opus_enc_open(&opus_enc_cfg, sizeof(esp_opus_enc_config_t),
                                              &encoder_handle);
-                if (encoder_handle == nullptr) {
+                if (encoder_handle != nullptr) {
+                    // Get frame size
+                    int frame_size = 0;
+                    int outbuf_size = 0;
+                    esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
+                    frame_size = frame_size / sizeof(int16_t);
+                    // Encode all PCM data
+                    int packets = 0;
+                    std::vector<int16_t> in_buffer(frame_size);
+                    esp_audio_enc_in_frame_t in = {};
+                    esp_audio_enc_out_frame_t out = {};
+                    const size_t cached_samples = this_->wake_word_audio_cache_.Size();
+                    for (size_t offset = 0;
+                         offset + static_cast<size_t>(frame_size) <= cached_samples;
+                         offset += frame_size) {
+                        if (this_->wake_word_audio_cache_.Read(offset, in_buffer.data(),
+                                                               frame_size) !=
+                            static_cast<size_t>(frame_size)) {
+                            break;
+                        }
+                        std::vector<uint8_t> opus_buf(outbuf_size);
+                        in.buffer = reinterpret_cast<uint8_t*>(in_buffer.data());
+                        in.len = frame_size * sizeof(int16_t);
+                        out.buffer = opus_buf.data();
+                        out.len = outbuf_size;
+                        out.encoded_bytes = 0;
+                        ret = esp_opus_enc_process(encoder_handle, &in, &out);
+                        if (ret == ESP_AUDIO_ERR_OK) {
+                            std::lock_guard<std::mutex> lock(this_->wake_word_mutex_);
+                            this_->wake_word_opus_.emplace_back(
+                                opus_buf.data(), opus_buf.data() + out.encoded_bytes);
+                            this_->wake_word_cv_.notify_all();
+                            packets++;
+                        } else {
+                            ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
+                        }
+                    }
+                    this_->wake_word_audio_cache_.Clear();
+                    // Close encoder
+                    esp_opus_enc_close(encoder_handle);
+                    auto end_time = esp_timer_get_time();
+                    ESP_LOGI(TAG, "Encode wake word opus %d packets in %ld ms", packets,
+                             (long)((end_time - start_time) / 1000));
+                } else {
                     ESP_LOGE(TAG, "Failed to create audio encoder, error code: %d", ret);
                     this_->wake_word_audio_cache_.Clear();
-                    std::lock_guard<std::mutex> lock(this_->wake_word_mutex_);
-                    this_->wake_word_opus_.push_back(std::vector<uint8_t>());
-                    this_->wake_word_cv_.notify_all();
-                    vTaskDelete(nullptr);
-                    return;
                 }
-                // Get frame size
-                int frame_size = 0;
-                int outbuf_size = 0;
-                esp_opus_enc_get_frame_size(encoder_handle, &frame_size, &outbuf_size);
-                frame_size = frame_size / sizeof(int16_t);
-                // Encode all PCM data
-                int packets = 0;
-                std::vector<int16_t> in_buffer(frame_size);
-                esp_audio_enc_in_frame_t in = {};
-                esp_audio_enc_out_frame_t out = {};
-                const size_t cached_samples = this_->wake_word_audio_cache_.Size();
-                for (size_t offset = 0; offset + static_cast<size_t>(frame_size) <= cached_samples;
-                     offset += frame_size) {
-                    if (this_->wake_word_audio_cache_.Read(offset, in_buffer.data(), frame_size) !=
-                        static_cast<size_t>(frame_size)) {
-                        break;
-                    }
-                    std::vector<uint8_t> opus_buf(outbuf_size);
-                    in.buffer = reinterpret_cast<uint8_t*>(in_buffer.data());
-                    in.len = frame_size * sizeof(int16_t);
-                    out.buffer = opus_buf.data();
-                    out.len = outbuf_size;
-                    out.encoded_bytes = 0;
-                    ret = esp_opus_enc_process(encoder_handle, &in, &out);
-                    if (ret == ESP_AUDIO_ERR_OK) {
-                        std::lock_guard<std::mutex> lock(this_->wake_word_mutex_);
-                        this_->wake_word_opus_.emplace_back(opus_buf.data(),
-                                                            opus_buf.data() + out.encoded_bytes);
-                        this_->wake_word_cv_.notify_all();
-                        packets++;
-                    } else {
-                        ESP_LOGE(TAG, "Failed to encode audio, error code: %d", ret);
-                    }
-                }
-                this_->wake_word_audio_cache_.Clear();
-                // Close encoder
-                esp_opus_enc_close(encoder_handle);
-                auto end_time = esp_timer_get_time();
-                ESP_LOGI(TAG, "Encode wake word opus %d packets in %ld ms", packets,
-                         (long)((end_time - start_time) / 1000));
-
+            }
+            {
                 std::lock_guard<std::mutex> lock(this_->wake_word_mutex_);
                 this_->wake_word_opus_.push_back(std::vector<uint8_t>());
                 this_->wake_word_cv_.notify_all();
             }
-            vTaskDelete(NULL);
+            vTaskDelete(nullptr);
         },
         "encode_wake_word", stack_size, this, 2, wake_word_encode_task_stack_,
         wake_word_encode_task_buffer_);

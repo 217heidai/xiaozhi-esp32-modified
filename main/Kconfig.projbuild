@@ -1046,6 +1046,33 @@ choice WAKE_WORD_TYPE
         help
             Requires ESP32-S3, ESP32-P4, or ESP32-S31 and PSRAM
 
+    config USE_XIAOZHI_WAKE
+        bool "XiaozhiWake model (Customizable Wake Word)"
+        depends on IDF_TARGET_ESP32C3 || IDF_TARGET_ESP32C5 || IDF_TARGET_ESP32C6 || (IDF_TARGET_ESP32 && SPIRAM) || ((IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM)
+        help
+            Zero-shot bilingual wake-word engine (78/xiaozhi-wake). Supports customizable
+            Chinese and English wake phrases via assets or NVS.
+
+endchoice
+
+choice XIAOZHI_WAKE_MODEL
+    prompt "XiaozhiWake Model Size"
+    depends on USE_XIAOZHI_WAKE
+    default XIAOZHI_WAKE_MODEL_SMALL if (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+    default XIAOZHI_WAKE_MODEL_TINY
+    help
+        Choose which pretrained XiaozhiWake .xzwk model to package into default assets.
+
+    config XIAOZHI_WAKE_MODEL_TINY
+        bool "Tiny (164 KB, all targets)"
+        help
+            Lightweight model suitable for all supported targets including no-PSRAM chips (ESP32-C3/C5/C6).
+
+    config XIAOZHI_WAKE_MODEL_SMALL
+        bool "Small (510 KB, higher accuracy, requires PSRAM)"
+        depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
+        help
+            Higher-accuracy model for PSRAM targets (ESP32-S3, ESP32-P4, ESP32-S31).
 endchoice
 
 config CUSTOM_WAKE_WORD
@@ -1092,14 +1119,14 @@ config CUSTOM_WAKE_WORD_THRESHOLD
 config SEND_WAKE_WORD_DATA
     bool "Send Wake Word Data"
     default y
-    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
+    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD || (USE_XIAOZHI_WAKE && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM)
     help
         Send wake word data to the server as the first message of the conversation and wait for response
 
 config WAKE_WORD_DETECTION_IN_LISTENING
     bool "Enable Wake Word Detection in Listening Mode"
     default n
-    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD
+    depends on USE_AFE_WAKE_WORD || USE_CUSTOM_WAKE_WORD || (USE_XIAOZHI_WAKE && (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM)
     help
         Enable wake word detection while in listening mode.
         When enabled, the device can detect wake word during listening,
@@ -1111,8 +1138,9 @@ config USE_AUDIO_PROCESSOR
     default y
     depends on (IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32P4 || IDF_TARGET_ESP32S31) && SPIRAM
     help
-        Enable the shared AFE uplink path with AEC and VAD. Noise suppression
-        is not enabled because this project does not provide an NSNet model.
+        Enable the shared audio uplink path with xiaozhi-aec (when a playback
+        reference channel is present) and AFE VAD. Noise suppression is not
+        enabled because this project does not provide an NSNet model.
         Requires ESP32-S3, ESP32-P4, or ESP32-S31 with PSRAM.
 
 config USE_DEVICE_AEC
@@ -1128,7 +1156,10 @@ config USE_DEVICE_AEC
         || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_3_49 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_3_49_V2 || BOARD_TYPE_WAVESHARE_ESP32_S3_RLCD_4_2 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_RLCD_4_2B || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_RLCD_4_2C || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_85B || BOARD_TYPE_ZHENGCHEN_CAM || BOARD_TYPE_ZHENGCHEN_CAM_ML307 \
         || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_4_3C || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_LCD_1_54 || BOARD_TYPE_WAVESHARE_ESP32_S3_LCD_0_85 || BOARD_TYPE_AI_VOX3 || BOARD_TYPE_WAVESHARE_ESP32_S3_TOUCH_AMOLED_1_43C || BOARD_TYPE_ATK_DNESP32S3_BOX3)
     help
-        To work properly, device-side AEC requires a clean output reference path from the speaker signal and physical acoustic isolation between the microphone and speaker.
+        Enable device-side Acoustic Echo Cancellation powered by xiaozhi-aec
+        (128 ms Two-Path PBFDKF + 58 KB Int8 neural residual echo suppressor).
+        Requires a clean output reference path from the speaker signal and
+        reasonable acoustic coupling between microphone and speaker.
 
 config USE_SERVER_AEC
     bool "Enable Server-Side AEC (Unstable)"

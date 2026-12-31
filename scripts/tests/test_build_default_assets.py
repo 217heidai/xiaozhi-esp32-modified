@@ -271,6 +271,183 @@ class ConfiguredAssetsTest(unittest.TestCase):
             self.assertIn("requires selected, available", result.stderr)
             self.assertFalse((root / "unused.bin").exists())
 
+    def test_bundlefs_builds_self_describing_bundles_without_index_json(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import bundlefs_packer
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            font = root / "font_noto_sans_common_16_4.bin"
+            font.write_bytes(b"CBIN" + b"\x11" * 100)
+            emoji_dir = root / "twemoji_32"
+            emoji_dir.mkdir()
+            (emoji_dir / "neutral.png").write_bytes(b"\x89PNG" + b"\x22" * 33)
+            (emoji_dir / "happy.png").write_bytes(b"\x89PNG" + b"\x33" * 77)
+            extra_dir = root / "extra_eaf"
+            extra_dir.mkdir()
+            (extra_dir / "happy.eaf").write_bytes(b"EAF1" + b"\x44" * 29)
+            xzwk = root / "tiny.xzwk"
+            xzwk.write_bytes(b"XZWK" + b"\x55" * 1200)
+            output = root / "assets_bundlefs.bin"
+
+            ok = BUILD.build_assets_bundlefs(
+                None,
+                None,
+                str(font),
+                str(emoji_dir),
+                str(extra_dir),
+                str(output),
+                partition_size=1024 * 1024,
+                font_bundle_id="noto-v1",
+                entry_capacity=16,
+                xiaozhi_wake_model=str(xzwk),
+                xiaozhi_wake_defaults={
+                    "language_mode": "zh",
+                    "keywords": [{"text": "你好小智", "tokens": [224, 134, 349, 396]}],
+                },
+            )
+            self.assertTrue(ok)
+            raw = output.read_bytes()
+            self.assertLess(len(raw), 1024 * 1024)  # Trimmed image
+
+            geom, files = bundlefs_packer.read_bundlefs_image(raw)
+            self.assertEqual(geom.partition_size, 1024 * 1024)
+            self.assertEqual(geom.entry_capacity, 16)
+            self.assertEqual(set(files.keys()), {"wake", "font", "emoji"})
+            self.assertNotIn("index.json", files)
+
+            wake_meta, wake_entries = bundlefs_packer.read_bundle(files["wake"])
+            self.assertEqual(wake_meta["engine"], "xiaozhi_wake")
+            self.assertEqual(wake_meta["defaults"]["keywords"][0]["text"], "你好小智")
+            self.assertEqual(wake_entries["model.xzwk"], xzwk.read_bytes())
+
+            font_meta, font_entries = bundlefs_packer.read_bundle(files["font"])
+            self.assertEqual(
+                font_meta,
+                {"charset": "common", "size": 16, "bpp": 4, "bundle": "noto-v1"},
+            )
+            self.assertEqual(font_entries["font.cbin"], font.read_bytes())
+
+            emoji_meta, emoji_entries = bundlefs_packer.read_bundle(files["emoji"])
+            self.assertEqual(emoji_meta["collection"], "twemoji_32")
+            self.assertEqual(emoji_entries["neutral"], (emoji_dir / "neutral.png").read_bytes())
+            self.assertEqual(emoji_entries["happy"], (emoji_dir / "happy.png").read_bytes())
+            self.assertEqual(emoji_entries["happy.eaf"], (extra_dir / "happy.eaf").read_bytes())
+
+    def test_bundlefs_rejects_oversized_payload(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xzwk = root / "huge.xzwk"
+            xzwk.write_bytes(b"XZWK" + b"\x00" * (200 * 1024))
+            output = root / "assets_bundlefs.bin"
+            # 128 KiB partition leaves only 1 data block (64 KiB)
+            ok = BUILD.build_assets_bundlefs(
+                None,
+                None,
+                None,
+                None,
+                None,
+                str(output),
+                partition_size=128 * 1024,
+                xiaozhi_wake_model=str(xzwk),
+            )
+            self.assertFalse(ok)
+            self.assertFalse(output.exists())
+
+    def test_bundlefs_empty_volume_on_no_assets(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import bundlefs_packer
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            sdkconfig = root / "sdkconfig"
+            sdkconfig.write_text("CONFIG_WAKE_WORD_DISABLED=y\n", encoding="utf-8")
+            output = root / "empty_bundlefs.bin"
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/build_default_assets.py"),
+                    "--sdkconfig",
+                    str(sdkconfig),
+                    "--output",
+                    str(output),
+                    "--format",
+                    "bundlefs",
+                    "--max_size",
+                    "0x200000",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            geom, files = bundlefs_packer.read_bundlefs_image(output.read_bytes())
+            self.assertEqual(geom.partition_size, 0x200000)
+            self.assertEqual(files, {})
+
+    def test_xiaozhi_wake_auto_defaults_for_bundlefs_and_legacy(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        import bundlefs_packer
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            xzwk = root / "xzwk-v1-tiny.xzwk"
+            xzwk.write_bytes(b"XZWK" + b"\x01\x00\x00\x00" + b"\x22" * 2048)
+
+            zh_sdk = root / "sdkconfig.zh"
+            zh_sdk.write_text(
+                "CONFIG_LANGUAGE_ZH_CN=y\nCONFIG_USE_XIAOZHI_WAKE=y\n",
+                encoding="utf-8",
+            )
+            bf_out = root / "zh_bundlefs.bin"
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/build_default_assets.py"),
+                    "--sdkconfig", str(zh_sdk),
+                    "--output", str(bf_out),
+                    "--format", "bundlefs",
+                    "--max_size", "0x200000",
+                    "--xiaozhi_wake_model", str(xzwk),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            _, files = bundlefs_packer.read_bundlefs_image(bf_out.read_bytes())
+            meta, entries = bundlefs_packer.read_bundle(files["wake"])
+            self.assertEqual(meta["engine"], "xiaozhi_wake")
+            self.assertEqual(meta["model"], "xzwk-v1-tiny")
+            self.assertEqual(meta["variant"], "tiny")
+            self.assertEqual(meta["defaults"]["language_mode"], "auto")
+            self.assertEqual(meta["defaults"]["keywords"][0]["text"], "你好小智")
+            self.assertEqual(entries["model.xzwk"], xzwk.read_bytes())
+
+            en_sdk = root / "sdkconfig.en"
+            en_sdk.write_text(
+                "CONFIG_LANGUAGE_EN_US=y\nCONFIG_USE_XIAOZHI_WAKE=y\n",
+                encoding="utf-8",
+            )
+            legacy_out = root / "en_legacy.bin"
+            res_leg = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "scripts/build_default_assets.py"),
+                    "--sdkconfig", str(en_sdk),
+                    "--output", str(legacy_out),
+                    "--format", "legacy",
+                    "--max_size", "0x100000",
+                    "--xiaozhi_wake_model", str(xzwk),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res_leg.returncode, 0, res_leg.stderr)
+            leg_files = BUILD.read_assets_entries(str(legacy_out))
+            self.assertIn("xiaozhi_wake.xzwk", leg_files)
+            idx = json.loads(leg_files["index.json"][0])
+            self.assertEqual(idx["xiaozhi_wake"]["model"], "xiaozhi_wake.xzwk")
+            self.assertEqual(idx["xiaozhi_wake"]["language_mode"], "auto")
+            self.assertEqual(idx["xiaozhi_wake"]["keywords"][0]["text"], "Hey Nova")
+
 
 if __name__ == "__main__":
     unittest.main()
