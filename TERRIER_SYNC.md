@@ -7,7 +7,7 @@
 ## 基线
 
 - 上游：`https://github.com/78/xiaozhi-esp32`
-- 基线提交：`v2.7.0` tag（`47d7d92`，2026-12-30 合并；此前基线 a3134949 是 squash 同步、非真 merge，合并时用 `git merge-tree --merge-base=a3134949` 计算，合并提交第二父为 v2.7.0，之后正常 merge 即可）。不启用 xiaozhi-wake：assets 不放 .xzwk 模型，运行时探针不到模型自动回退 ESP-SR（WakeNet/MultiNet）。
+- 基线提交：上游 main `5575c3d`（固件 2.8.1，2026-12-31 合并；此前 v2.7.0 tag `47d7d92` 于 2026-12-30 合并，之后正常 merge 即可）。不启用 xiaozhi-wake：assets 不放 .xzwk 模型，运行时探针不到模型自动回退 ESP-SR（WakeNet/MultiNet）。2.8 起 assets 默认 BundleFS v3（wake/font/emoji 三 bundle）；上游打包器 emoji bundle 原只认 .png/.gif，本分支在 `scripts/build_default_assets.py` 补了 `.efc`，否则 16 段小狗会被静默丢弃（assets 从约 7.8MB 掉到 1.7MB）。
 - 板子：Movecall Moji ESP32-S3（`movecall/moji-esp32s3`），240×240 圆屏
 - 语言 / 唤醒词是构建参数，不在代码里：`--language zh-CN --wake-word nihaoxiaozhi`
 
@@ -45,8 +45,8 @@
   `reading` → `browsing` → `traveling`，循环；按“狗的一天”排，每一步都是上一步的自然结果）。
   切歌时机按每段自身的时长（9 秒 / 8 秒 / 7 秒）；时长向下取整，begging 7.25 秒→7 秒、reading 8.5 秒→8 秒，尾巴直接切掉，不重播开头。
   一轮对话说完回到待机时放一次 `done`（打勾），然后继续轮换。
-- 16 段全在资源里：EFC+zlib+legacy 压缩后 16 段合计 6,232,509 字节（约 5.95MB），总资源 7,813,544 字节，
-  余量约 575KB（见“资源预算”）。
+- 16 段全在资源里：EFC+zlib+legacy 压缩后 16 段合计 6,232,509 字节（约 5.95MB），总资源 7,995,392 字节（BundleFS），
+  余量 393,216 字节（384KB）（见“资源预算”）。
 
 ## 开关
 
@@ -102,7 +102,7 @@ git rebase --continue
 ## 资源预算
 
 资源分区上限 8,388,608 字节。当前 16 段 EFC 合计 6,232,509 字节，
-加其它资源约 1,581,035 字节，总资源 7,813,544 字节，余量约 575KB。
+BundleFS 镜像总资源 7,995,392 字节，余量 393,216 字节（384KB，含 64KB 块取整）。
 加新表情前先算总大小；超了就降色、降帧或去掉一段，不要直接加。
 
 ## 已知坑：EFC 不要用 PRED 编码

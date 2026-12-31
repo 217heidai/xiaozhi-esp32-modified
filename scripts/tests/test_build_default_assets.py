@@ -283,6 +283,7 @@ class ConfiguredAssetsTest(unittest.TestCase):
             emoji_dir.mkdir()
             (emoji_dir / "neutral.png").write_bytes(b"\x89PNG" + b"\x22" * 33)
             (emoji_dir / "happy.png").write_bytes(b"\x89PNG" + b"\x33" * 77)
+            (emoji_dir / "speaking.efc").write_bytes(b"EFC1" + b"\x66" * 55)
             extra_dir = root / "extra_eaf"
             extra_dir.mkdir()
             (extra_dir / "happy.eaf").write_bytes(b"EAF1" + b"\x44" * 29)
@@ -333,6 +334,7 @@ class ConfiguredAssetsTest(unittest.TestCase):
             self.assertEqual(emoji_entries["neutral"], (emoji_dir / "neutral.png").read_bytes())
             self.assertEqual(emoji_entries["happy"], (emoji_dir / "happy.png").read_bytes())
             self.assertEqual(emoji_entries["happy.eaf"], (extra_dir / "happy.eaf").read_bytes())
+            self.assertEqual(emoji_entries["speaking"], (emoji_dir / "speaking.efc").read_bytes())
 
     def test_bundlefs_rejects_oversized_payload(self):
         with tempfile.TemporaryDirectory() as directory:

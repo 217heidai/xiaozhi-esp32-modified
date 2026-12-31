@@ -1104,14 +1104,14 @@ def build_assets_bundlefs(wakenet_model_paths, multinet_model_paths, text_font_p
                 {"font.cbin": font_bytes}, meta=font_meta
             )
 
-        # 3. `emoji` Bundle (LVGL PNG/GIF collection + esp-hi .eaf extra files)
+        # 3. `emoji` Bundle (LVGL PNG/GIF/EFC collection + esp-hi .eaf extra files)
         emoji_entries = {}
         emoji_meta = {}
         if emoji_collection_path and os.path.exists(emoji_collection_path):
             emoji_meta["collection"] = os.path.basename(emoji_collection_path)
             for root, _, files in os.walk(emoji_collection_path):
                 for fname in sorted(files):
-                    if fname.lower().endswith(('.png', '.gif')):
+                    if fname.lower().endswith(('.png', '.gif', '.efc')):
                         stem = os.path.splitext(fname)[0]
                         with open(os.path.join(root, fname), 'rb') as f:
                             emoji_entries[stem] = f.read()
